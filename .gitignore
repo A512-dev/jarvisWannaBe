@@ -1,2 +1,4 @@
 .env.development
-internal/data
+.env
+/internal/data/*
+!/internal/data/*.go

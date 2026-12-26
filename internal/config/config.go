@@ -12,14 +12,18 @@ import (
 type Config struct {
 	TelegramToken string
 	AllowedUserID int64
+	GeminiAPIKey  string
+	GeminiModel   string
 }
 
 // Load reads and validates the environment variables needed by the bot.
-// TODO: this should see if the enviroment is in dev mode then if yes read from .env.development
-// but if not it should read from .env
 func Load() (Config, error) {
-	if err := godotenv.Load(".env.development"); err != nil && !os.IsNotExist(err) {
-		return Config{}, fmt.Errorf("load .env.development: %w", err)
+	envFile := ".env"
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("APP_ENV")), "development") {
+		envFile = ".env.development"
+	}
+	if err := godotenv.Load(envFile); err != nil && !os.IsNotExist(err) {
+		return Config{}, fmt.Errorf("load %s: %w", envFile, err)
 	}
 
 	token := strings.TrimSpace(os.Getenv("TELEGRAM_BOT_TOKEN"))
@@ -37,8 +41,14 @@ func Load() (Config, error) {
 		return Config{}, fmt.Errorf("ALLOWED_USER_ID must be a valid int64: %w", err)
 	}
 
+	model := strings.TrimSpace(os.Getenv("GEMINI_MODEL"))
+	if model == "" {
+		model = "gemini-helium"
+	}
 	return Config{
 		TelegramToken: token,
 		AllowedUserID: allowedUserID,
+		GeminiAPIKey:  strings.TrimSpace(os.Getenv("GEMINI_API_KEY")),
+		GeminiModel:   model,
 	}, nil
 }
