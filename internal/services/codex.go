@@ -1,0 +1,296 @@
+package services
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os/exec"
+	"sync"
+
+	"example.com/jarvis/internal/data"
+)
+
+// Codex uses a local Codex app-server as an LLM backend.
+// One instance keeps one conversation until it is closed.
+type Codex struct {
+	mu      sync.Mutex
+	cmd     *exec.Cmd
+	stdin   io.WriteCloser
+	session *codexSession
+	closed  bool
+	history []data.Message
+}
+
+var _ LLM = (*Codex)(nil)
+
+// ErrCodexPermissionsNotConfigured prevents Codex from starting before
+// Jarvis can enforce the user's action permissions.
+var ErrCodexPermissionsNotConfigured = errors.New("Codex is unavailable until action permissions are configured")
+
+// RestoreHistory supplies Jarvis-owned messages to a new Codex conversation.
+func (c *Codex) RestoreHistory(messages []data.Message) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed || c.session != nil {
+		return errors.New("Codex history must be restored before the conversation starts")
+	}
+	for _, message := range messages {
+		if message.Role != data.UserRole && message.Role != data.AssistantRole {
+			return errors.New("Codex history contains an unknown message role")
+		}
+	}
+	c.history = append([]data.Message(nil), messages...)
+	return nil
+}
+
+// Generate sends a message to the same read-only Codex conversation.
+// Jarvis's action tiers and interactive approvals are not yet integrated.
+func (c *Codex) Generate(ctx context.Context, message string) (string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.closed {
+		return "", errors.New("Codex conversation is closed")
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if c.session == nil {
+		// A read-only sandbox still permits actions that need a tier decision.
+		return "", ErrCodexPermissionsNotConfigured
+	}
+
+	// Killing the process unblocks I/O if the request is cancelled.
+	finished := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		_ = c.cmd.Process.Kill()
+		close(finished)
+	})
+	response, err := c.session.turn(message)
+	if !stop() {
+		<-finished
+	}
+	if ctx.Err() != nil {
+		err = ctx.Err()
+	}
+	if err != nil {
+		// A failed or interrupted protocol exchange cannot safely be resumed.
+		c.close()
+		return "", err
+	}
+	return response, nil
+}
+
+func (c *Codex) start() error {
+	cmd := exec.Command("codex", "app-server", "--stdio")
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return fmt.Errorf("open Codex input: %w", err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = stdin.Close()
+		return fmt.Errorf("open Codex output: %w", err)
+	}
+	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		_ = stdout.Close()
+		return fmt.Errorf("start Codex app-server: %w", err)
+	}
+	c.cmd = cmd
+	c.stdin = stdin
+	c.session = newCodexSession(stdin, stdout)
+	c.session.history = c.history
+	return nil
+}
+
+// Close stops the app-server and discards the in-memory conversation.
+func (c *Codex) Close() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.close()
+	return nil
+}
+
+func (c *Codex) close() {
+	c.closed = true
+	if c.cmd != nil {
+		_ = c.stdin.Close()
+		_ = c.cmd.Process.Kill()
+		_ = c.cmd.Wait()
+	}
+}
+
+type codexMessage struct {
+	ID     json.RawMessage `json:"id"`
+	Method string          `json:"method"`
+	Result json.RawMessage `json:"result"`
+	Params json.RawMessage `json:"params"`
+	Error  *struct {
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+type codexSession struct {
+	send     *json.Encoder
+	scanner  *bufio.Scanner
+	threadID string
+	history  []data.Message
+}
+
+func newCodexSession(input io.Writer, output io.Reader) *codexSession {
+	scanner := bufio.NewScanner(output)
+	scanner.Buffer(make([]byte, 4096), 8*1024*1024)
+	return &codexSession{send: json.NewEncoder(input), scanner: scanner}
+}
+
+func (s *codexSession) startTurn(prompt string) error {
+	return s.send.Encode(map[string]any{
+		"id": 2, "method": "turn/start", "params": map[string]any{
+			"threadId": s.threadID,
+			"input":    []map[string]string{{"type": "text", "text": prompt}},
+		},
+	})
+}
+
+// turn initializes a conversation once and sends subsequent messages to it.
+func (s *codexSession) turn(prompt string) (string, error) {
+	if s.threadID != "" {
+		if err := s.startTurn(prompt); err != nil {
+			return "", fmt.Errorf("start Codex turn: %w", err)
+		}
+	} else if err := s.send.Encode(map[string]any{
+		"id": 0, "method": "initialize",
+		"params": map[string]any{"clientInfo": map[string]string{
+			"name": "jarvis", "version": "0.1.0",
+		}},
+	}); err != nil {
+		return "", fmt.Errorf("initialize Codex: %w", err)
+	}
+
+	var turnID, answer string
+	for s.scanner.Scan() {
+		var msg codexMessage
+		if err := json.Unmarshal(s.scanner.Bytes(), &msg); err != nil {
+			return "", fmt.Errorf("read Codex message: %w", err)
+		}
+		if msg.Method != "" && len(msg.ID) != 0 {
+			return "", fmt.Errorf("Codex requested unsupported interactive action %q", msg.Method)
+		}
+		if msg.Error != nil {
+			return "", fmt.Errorf("Codex app-server: %s", msg.Error.Message)
+		}
+
+		switch string(msg.ID) {
+		case "0":
+			if err := s.send.Encode(map[string]any{"method": "initialized"}); err != nil {
+				return "", fmt.Errorf("acknowledge Codex: %w", err)
+			}
+			if err := s.send.Encode(map[string]any{
+				"id": 1, "method": "thread/start", "params": map[string]any{
+					"approvalPolicy": "never", "sandbox": "read-only", "ephemeral": true,
+				},
+			}); err != nil {
+				return "", fmt.Errorf("start Codex thread: %w", err)
+			}
+		case "1":
+			var result struct {
+				Thread struct {
+					ID string `json:"id"`
+				} `json:"thread"`
+			}
+			if err := json.Unmarshal(msg.Result, &result); err != nil || result.Thread.ID == "" {
+				return "", errors.New("Codex returned an invalid thread")
+			}
+			s.threadID = result.Thread.ID
+			if len(s.history) > 0 {
+				items := make([]map[string]any, 0, len(s.history))
+				for _, message := range s.history {
+					contentType := "input_text"
+					if message.Role == data.AssistantRole {
+						contentType = "output_text"
+					}
+					items = append(items, map[string]any{
+						"type": "message", "role": message.Role,
+						"content": []map[string]string{{"type": contentType, "text": message.Content}},
+					})
+				}
+				if err := s.send.Encode(map[string]any{
+					"id": 3, "method": "thread/inject_items",
+					"params": map[string]any{"threadId": s.threadID, "items": items},
+				}); err != nil {
+					return "", fmt.Errorf("restore Codex history: %w", err)
+				}
+			} else if err := s.startTurn(prompt); err != nil {
+				return "", fmt.Errorf("start Codex turn: %w", err)
+			}
+		case "3":
+			s.history = nil
+			if err := s.startTurn(prompt); err != nil {
+				return "", fmt.Errorf("start Codex turn: %w", err)
+			}
+		case "2":
+			var result struct {
+				Turn struct {
+					ID string `json:"id"`
+				} `json:"turn"`
+			}
+			if err := json.Unmarshal(msg.Result, &result); err != nil || result.Turn.ID == "" {
+				return "", errors.New("Codex returned an invalid turn")
+			}
+			turnID = result.Turn.ID
+		}
+
+		switch msg.Method {
+		case "item/completed":
+			var params struct {
+				ThreadID string `json:"threadId"`
+				TurnID   string `json:"turnId"`
+				Item     struct {
+					Type string `json:"type"`
+					Text string `json:"text"`
+				} `json:"item"`
+			}
+			if err := json.Unmarshal(msg.Params, &params); err != nil {
+				return "", fmt.Errorf("read Codex item: %w", err)
+			}
+			if turnID != "" && params.ThreadID == s.threadID && params.TurnID == turnID && params.Item.Type == "agentMessage" {
+				answer = params.Item.Text
+			}
+		case "turn/completed":
+			var params struct {
+				ThreadID string `json:"threadId"`
+				Turn     struct {
+					ID     string `json:"id"`
+					Status string `json:"status"`
+					Error  *struct {
+						Message string `json:"message"`
+					} `json:"error"`
+				} `json:"turn"`
+			}
+			if err := json.Unmarshal(msg.Params, &params); err != nil {
+				return "", fmt.Errorf("read Codex turn: %w", err)
+			}
+			if turnID == "" || params.ThreadID != s.threadID || params.Turn.ID != turnID {
+				return "", errors.New("Codex completed an unexpected turn")
+			}
+			if params.Turn.Status != "completed" {
+				if params.Turn.Error != nil {
+					return "", fmt.Errorf("Codex turn %s: %s", params.Turn.Status, params.Turn.Error.Message)
+				}
+				return "", fmt.Errorf("Codex turn %s", params.Turn.Status)
+			}
+			if answer == "" {
+				return "", errors.New("Codex completed without a response")
+			}
+			return answer, nil
+		}
+	}
+	if err := s.scanner.Err(); err != nil {
+		return "", fmt.Errorf("read Codex output: %w", err)
+	}
+	return "", errors.New("Codex stopped before the turn completed")
+}
