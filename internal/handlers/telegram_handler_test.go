@@ -1,0 +1,85 @@
+package handlers
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"example.com/jarvis/internal/permissions"
+	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
+)
+
+type fakeBot struct {
+	messages  []tgbotapi.MessageConfig
+	callbacks int
+}
+
+func (b *fakeBot) Send(message tgbotapi.Chattable) (tgbotapi.Message, error) {
+	if text, ok := message.(tgbotapi.MessageConfig); ok {
+		b.messages = append(b.messages, text)
+	}
+	return tgbotapi.Message{}, nil
+}
+func (b *fakeBot) Request(tgbotapi.Chattable) (*tgbotapi.APIResponse, error) {
+	b.callbacks++
+	return &tgbotapi.APIResponse{}, nil
+}
+func (*fakeBot) GetUpdates(tgbotapi.UpdateConfig) ([]tgbotapi.Update, error) { return nil, nil }
+
+type fakeWebFlow struct {
+	requested string
+	approved  int
+}
+
+func (f *fakeWebFlow) RequestRead(_ int64, address string) (permissions.Request, error) {
+	f.requested = address
+	return permissions.Request{ID: "0123456789abcdef0123456789abcdef", Target: address, ExpiresAt: time.Now().Add(time.Minute)}, nil
+}
+func (f *fakeWebFlow) RequestSearch(_ int64, question string) (permissions.Request, error) {
+	return f.RequestRead(0, question)
+}
+func (f *fakeWebFlow) Approve(_ context.Context, _ int64, _, _ string, _ int) (string, bool, error) {
+	f.approved++
+	return "answer", true, nil
+}
+func (*fakeWebFlow) Deny(int64, string) error { return nil }
+
+func TestHandlerIgnoresUnauthorizedAndGroupMessages(t *testing.T) {
+	bot := &fakeBot{}
+	flow := &fakeWebFlow{}
+	handler := NewTelegramHandler(bot, 42, flow)
+	for _, message := range []*tgbotapi.Message{
+		{From: &tgbotapi.User{ID: 99}, Chat: &tgbotapi.Chat{ID: 99, Type: "private"}, Text: "/read https://example.com"},
+		{From: &tgbotapi.User{ID: 42}, Chat: &tgbotapi.Chat{ID: -1, Type: "group"}, Text: "/read https://example.com"},
+	} {
+		handler.handleUpdate(context.Background(), tgbotapi.Update{Message: message})
+	}
+	if flow.requested != "" || len(bot.messages) != 0 {
+		t.Fatal("unauthorized or group message was processed")
+	}
+}
+
+func TestHandlerRequestsAndAcceptsApproval(t *testing.T) {
+	bot := &fakeBot{}
+	flow := &fakeWebFlow{}
+	handler := NewTelegramHandler(bot, 42, flow)
+	chat := &tgbotapi.Chat{ID: 42, Type: "private"}
+	handler.handleUpdate(context.Background(), tgbotapi.Update{Message: &tgbotapi.Message{
+		From: &tgbotapi.User{ID: 42}, Chat: chat, Text: "/read https://example.com/",
+	}})
+	if flow.requested != "https://example.com/" || len(bot.messages) != 1 || bot.messages[0].ReplyMarkup == nil {
+		t.Fatalf("expected an approval prompt, got %+v", bot.messages)
+	}
+	handler.handleUpdate(context.Background(), tgbotapi.Update{CallbackQuery: &tgbotapi.CallbackQuery{
+		ID: "callback-1", From: &tgbotapi.User{ID: 99}, Message: &tgbotapi.Message{Chat: chat}, Data: "a1:0123456789abcdef0123456789abcdef",
+	}})
+	if flow.approved != 0 {
+		t.Fatal("unauthorized callback was processed")
+	}
+	handler.handleUpdate(context.Background(), tgbotapi.Update{CallbackQuery: &tgbotapi.CallbackQuery{
+		ID: "callback-2", From: &tgbotapi.User{ID: 42}, Message: &tgbotapi.Message{Chat: chat}, Data: "a1:0123456789abcdef0123456789abcdef",
+	}})
+	if flow.approved != 1 || bot.callbacks != 1 || len(bot.messages) != 2 || bot.messages[1].Text != "answer" {
+		t.Fatalf("unexpected callback result: approved=%d callbacks=%d messages=%+v", flow.approved, bot.callbacks, bot.messages)
+	}
+}
