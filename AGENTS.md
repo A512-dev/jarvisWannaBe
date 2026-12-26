@@ -27,5 +27,5 @@
 
 ## Changes and Git
 
-- When the user explicitly requests code changes, keep them minimal and make small commits when practical. Preserve existing work and do not commit unrelated changes.
+- When the user explicitly requests code changes, keep them minimal. Ask for the user's permission before each commit, including small commits. Preserve existing work and do not commit unrelated changes.
 - Never touch frontend code in `E:\work\safety_flightops\aviation_management\frontend` unless the user explicitly asks; in the safety management project act only as a backend developer.
