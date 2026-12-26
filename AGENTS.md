@@ -20,7 +20,7 @@
 ## Current direction
 
 - The user has asked for implementation one file at a time, starting with config, then an agent and a general LLM interface in `internal/services/`. Explain the purpose of each piece as it is introduced.
-- Config loads `.env.development` and validates `TELEGRAM_TOKEN` and `ALLOWED_USER_ID`. Keep secrets out of Git.
+- Config loads `.env.development` and validates `TELEGRAM_BOT__TOKEN` and `ALLOWED_USER_ID`. Keep secrets out of Git.
 - The user wants to support Codex CLI, API-key providers, and possibly Claude Code CLI. Start from a general interface; ask before choosing a concrete backend or provider.
 - The user wants permissions configured through tiers. CLI agents can perform actions internally, so enforcement must be connected to the selected backend's actual execution controls; do not assume an outer check alone covers those actions.
 - A Telegram echo bot can be useful as an incremental connectivity test, but the user wants to build the actual bot and has not required an echo-only milestone.
@@ -28,4 +28,3 @@
 ## Changes and Git
 
 - When the user explicitly requests code changes, keep them minimal. Ask for the user's permission before each commit, including small commits. Preserve existing work and do not commit unrelated changes.
-- Never touch frontend code in `E:\work\safety_flightops\aviation_management\frontend` unless the user explicitly asks; in the safety management project act only as a backend developer.
