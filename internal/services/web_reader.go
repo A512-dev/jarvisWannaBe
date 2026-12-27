@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode"
 
 	"example.com/jarvis/internal/permissions"
 	"golang.org/x/net/html"
@@ -169,6 +170,9 @@ func (r *WebReader) Read(ctx context.Context, userID int64, approvalID, address 
 		}
 		return WebPage{}, errors.New("website redirected; the new URL requires separate approval")
 	}
+	if response.StatusCode == http.StatusForbidden {
+		return WebPage{}, errors.New("HTTP 403 Forbidden. The site refused this request. Jarvis cannot run browser challenges or sign in.")
+	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return WebPage{}, fmt.Errorf("website returned HTTP status %d", response.StatusCode)
 	}
@@ -189,14 +193,24 @@ func (r *WebReader) Read(ctx context.Context, userID int64, approvalID, address 
 
 func validateWebURL(address string) error {
 	parsed, err := url.Parse(address)
-	if err != nil || parsed.Hostname() == "" || parsed.User != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+	if err != nil || parsed.Hostname() == "" || parsed.User != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") ||
+		strings.Contains(address, "\\") || strings.IndexFunc(address, func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsControl(r) || unicode.Is(unicode.Cf, r)
+	}) >= 0 {
 		return errors.New("website URL must be an HTTP or HTTPS URL without credentials")
+	}
+	if ip, err := netip.ParseAddr(parsed.Hostname()); err == nil && !isPublicAddress(ip) {
+		return errNoPublicAddress
 	}
 	return nil
 }
 
 // Text extracts readable text without treating page content as instructions.
 func (p WebPage) Text() (string, error) {
+	return p.extract(false)
+}
+
+func (p WebPage) extract(withLinks bool) (string, error) {
 	if p.ContentType == "text/plain" {
 		return strings.TrimSpace(p.Content), nil
 	}
@@ -204,6 +218,8 @@ func (p WebPage) Text() (string, error) {
 		return "", errors.New("unsupported website content type")
 	}
 	tokenizer := html.NewTokenizer(strings.NewReader(p.Content))
+	base, _ := url.Parse(p.URL)
+	links := 0
 	var words []string
 	hiddenTag := ""
 	for {
@@ -214,7 +230,28 @@ func (p WebPage) Text() (string, error) {
 			}
 			return strings.Join(words, " "), nil
 		case html.StartTagToken:
-			name, _ := tokenizer.TagName()
+			name, attrs := tokenizer.TagName()
+			if withLinks && string(name) == "title" && (hiddenTag == "" || hiddenTag == "head") {
+				if tokenizer.Next() == html.TextToken {
+					words = append(words, "Page title:", strings.TrimSpace(string(tokenizer.Text())), "\n")
+				}
+				continue
+			}
+			if withLinks && base != nil && hiddenTag == "" && string(name) == "a" && links < 200 {
+				for attrs {
+					key, value, more := tokenizer.TagAttr()
+					attrs = more
+					if string(key) != "href" || len(value) > 512 || len(value) == 0 || value[0] == '#' {
+						continue
+					}
+					link, err := base.Parse(string(value))
+					if err == nil && link.Host == base.Host && link.Scheme == base.Scheme && validateWebURL(link.String()) == nil {
+						words = append(words, "["+link.String()+"]")
+						links++
+					}
+					break
+				}
+			}
 			if hiddenTag == "" && (string(name) == "head" || string(name) == "script" || string(name) == "style" || string(name) == "noscript") {
 				hiddenTag = string(name)
 			}

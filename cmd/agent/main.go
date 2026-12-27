@@ -34,11 +34,11 @@ func run() error {
 		return err
 	}
 	reader := services.NewWebReaderWithProxy(gate, cfg.ProxyURL, cfg.ProxyOn403)
-	flow := services.NewWebFlow(gate, reader, nil)
 	backend := &services.Codex{ProxyURL: cfg.ProxyURL, ProxyOn403: cfg.ProxyOn403}
 	defer backend.Close()
 	history := data.NewHistoryStore("internal/data/state/history.json")
 	agent := services.NewAgentWithHistory(backend, history)
+	flow := services.NewAssistantFlow(gate, reader, agent)
 	client := &http.Client{Timeout: 45 * time.Second}
 	if cfg.ProxyURL != nil {
 		transport := http.DefaultTransport.(*http.Transport).Clone()
@@ -59,5 +59,7 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 	log.Print("Jarvis is running. Send a message to chat, or use /read in Telegram.")
-	return handlers.NewTelegramHandlerWithChat(bot, cfg.AllowedUserID, flow, agent).Run(ctx)
+	handler := handlers.NewTelegramHandlerWithChat(bot, cfg.AllowedUserID, flow, agent)
+	handler.WebLog = &data.WebLog{Path: "internal/data/state/web.jsonl"}
+	return handler.Run(ctx)
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -24,20 +25,25 @@ type webSearcher interface {
 type webTask struct {
 	kind      string
 	input     string
+	question  string
+	food      foodQuery
 	expiresAt time.Time
 }
 
 // WebFlow coordinates web requests and their user approvals.
 type WebFlow struct {
-	mu      sync.Mutex
-	gate    *permissions.Gate
-	reader  pageReader
-	search  webSearcher
-	pending map[string]webTask
+	mu         sync.Mutex
+	gate       *permissions.Gate
+	reader     pageReader
+	search     webSearcher
+	foodClient *http.Client
+	agent      *Agent
+	lastPage   string
+	pending    map[string]webTask
 }
 
 func NewWebFlow(gate *permissions.Gate, reader *WebReader, search *GoogleSearch) *WebFlow {
-	flow := &WebFlow{gate: gate, pending: make(map[string]webTask)}
+	flow := &WebFlow{gate: gate, pending: make(map[string]webTask), foodClient: newFoodClient()}
 	if reader != nil {
 		flow.reader = reader
 	}
@@ -47,8 +53,19 @@ func NewWebFlow(gate *permissions.Gate, reader *WebReader, search *GoogleSearch)
 	return flow
 }
 
+// NewAssistantFlow connects approved lookups to the same conversation as chat.
+func NewAssistantFlow(gate *permissions.Gate, reader *WebReader, agent *Agent) *WebFlow {
+	flow := NewWebFlow(gate, reader, nil)
+	flow.agent = agent
+	return flow
+}
+
 // RequestRead prepares approval for a specific URL.
 func (f *WebFlow) RequestRead(userID int64, address string) (permissions.Request, error) {
+	return f.RequestPage(userID, address, "Summarize this page and highlight the most useful information.")
+}
+
+func (f *WebFlow) RequestPage(userID int64, address, question string) (permissions.Request, error) {
 	if f.gate == nil || f.reader == nil {
 		return permissions.Request{}, errors.New("website reading is unavailable")
 	}
@@ -62,7 +79,7 @@ func (f *WebFlow) RequestRead(userID int64, address string) (permissions.Request
 	if err != nil {
 		return permissions.Request{}, err
 	}
-	f.remember(request, "read", address)
+	f.remember(request, webTask{kind: "read", input: address, question: question})
 	return request, nil
 }
 
@@ -79,11 +96,11 @@ func (f *WebFlow) RequestSearch(userID int64, question string) (permissions.Requ
 	if err != nil {
 		return permissions.Request{}, err
 	}
-	f.remember(request, "search", question)
+	f.remember(request, webTask{kind: "search", input: question})
 	return request, nil
 }
 
-func (f *WebFlow) remember(request permissions.Request, kind, input string) {
+func (f *WebFlow) remember(request permissions.Request, task webTask) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	for id, task := range f.pending {
@@ -91,7 +108,15 @@ func (f *WebFlow) remember(request permissions.Request, kind, input string) {
 			delete(f.pending, id)
 		}
 	}
-	f.pending[request.ID] = webTask{kind: kind, input: input, expiresAt: request.ExpiresAt}
+	task.expiresAt = request.ExpiresAt
+	f.pending[request.ID] = task
+	if task.kind == "food" {
+		time.AfterFunc(time.Until(request.ExpiresAt), func() {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			delete(f.pending, request.ID)
+		})
+	}
 }
 
 // Approve records one confirmation and runs the task once enough are received.
@@ -114,12 +139,22 @@ func (f *WebFlow) Approve(ctx context.Context, userID int64, id, confirmationID 
 		return "", false, errors.New("web request is no longer available")
 	}
 	switch task.kind {
+	case "food":
+		result, err := f.searchFood(ctx, userID, id, task.food)
+		if err == nil && f.agent != nil && strings.HasPrefix(result, "Snappfood") {
+			question := "Use my food preferences and latest request to compare these " + task.food.Query + " matches. Give up to three options with dish price, delivery when known, and minimum order. Prices are estimates in toman."
+			answer, answerErr := f.answerPage(ctx, question, "Source: Snappfood\n\n"+result)
+			if answerErr == nil {
+				return "Snappfood\n\n" + answer, true, nil
+			}
+		}
+		return result, err == nil, err
 	case "read":
 		page, err := f.reader.Read(ctx, userID, id, task.input)
 		if err != nil {
 			return "", false, err
 		}
-		text, err := page.Text()
+		text, err := page.extract(f.agent != nil)
 		if err != nil {
 			return "", false, err
 		}
@@ -129,10 +164,22 @@ func (f *WebFlow) Approve(ctx context.Context, userID int64, id, confirmationID 
 			}
 			return "", false, errors.New("website has no readable text")
 		}
+		source := "Source: " + page.URL
 		if page.Truncated {
-			return fmt.Sprintf("Source: %s\n\n[Showing text from the first %d MiB of the page]\n\n%s", page.URL, maxPageBytes/(1024*1024), text), true, nil
+			source += fmt.Sprintf("\n[Showing text from the first %d MiB of the page]", maxPageBytes/(1024*1024))
 		}
-		return fmt.Sprintf("Source: %s\n\n%s", page.URL, text), true, nil
+		evidence := source + "\n\n" + text
+		if f.agent != nil {
+			f.mu.Lock()
+			f.lastPage = evidence
+			f.mu.Unlock()
+			answer, err := f.answerPage(ctx, task.question, evidence)
+			if err != nil {
+				return "", false, err
+			}
+			return source + "\n\n" + answer, true, nil
+		}
+		return evidence, true, nil
 	case "search":
 		blocks, err := f.search.Search(ctx, userID, id, task.input)
 		if err != nil {

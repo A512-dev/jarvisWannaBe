@@ -2,12 +2,17 @@ package services
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"example.com/jarvis/internal/data"
 	"example.com/jarvis/internal/handlers"
 	"example.com/jarvis/internal/permissions"
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
@@ -63,11 +68,23 @@ func TestTelegramReadFlowWithApproval(t *testing.T) {
 		From: &tgbotapi.User{ID: 42}, Chat: &tgbotapi.Chat{ID: 42, Type: "private"}, Text: "/read https://example.com/",
 	}}
 	done := make(chan error, 1)
-	go func() { done <- handlers.NewTelegramHandler(bot, 42, flow).Run(ctx) }()
+	handler := handlers.NewTelegramHandler(bot, 42, flow)
+	logPath := filepath.Join(t.TempDir(), "state", "web.jsonl")
+	handler.WebLog = &data.WebLog{Path: logPath}
+	go func() { done <- handler.Run(ctx) }()
 	select {
 	case result := <-bot.result:
 		if !strings.Contains(result, "Website text") || !strings.Contains(result, "https://example.com/") {
 			t.Fatalf("unexpected result %q", result)
+		}
+		records, err := os.ReadFile(logPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, expected := range []string{`"command"`, `"prompt"`, `"callback"`, `"result"`, "Website text"} {
+			if !strings.Contains(string(records), expected) {
+				t.Fatalf("missing %s in web log", expected)
+			}
 		}
 	case <-ctx.Done():
 		t.Fatal("Telegram lookup did not complete")
@@ -75,6 +92,67 @@ func TestTelegramReadFlowWithApproval(t *testing.T) {
 	cancel()
 	if err := <-done; err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestTelegramForbiddenAndRepeatedApproval(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	gate, err := permissions.NewGate(42, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	reader := NewWebReader(gate)
+	reader.client.Transport = transportFunc(func(*http.Request) (*http.Response, error) {
+		calls.Add(1)
+		return &http.Response{StatusCode: http.StatusForbidden, Body: http.NoBody}, nil
+	})
+	bot := &integrationBot{ctx: ctx, updates: make(chan tgbotapi.Update, 1), result: make(chan string, 1)}
+	handler := handlers.NewTelegramHandler(bot, 42, NewWebFlow(gate, reader, nil))
+	logPath := filepath.Join(t.TempDir(), "web.jsonl")
+	handler.WebLog = &data.WebLog{Path: logPath}
+	chat := &tgbotapi.Chat{ID: 42, Type: "private"}
+	user := &tgbotapi.User{ID: 42}
+	bot.updates <- tgbotapi.Update{UpdateID: 1, Message: &tgbotapi.Message{
+		From: user, Chat: chat, Text: "/read https://example.com/",
+	}}
+	done := make(chan error, 1)
+	go func() { done <- handler.Run(ctx) }()
+	for i, expected := range []string{"403", "already used"} {
+		select {
+		case result := <-bot.result:
+			if !strings.Contains(result, expected) {
+				t.Fatalf("expected %s, got %s", expected, result)
+			}
+		case <-ctx.Done():
+			t.Fatal("missing Telegram reply")
+		}
+		records, err := os.ReadFile(logPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lines := strings.Split(strings.TrimSpace(string(records)), "\n")
+		var event map[string]string
+		if err := json.Unmarshal([]byte(lines[len(lines)-1]), &event); err != nil {
+			t.Fatal(err)
+		}
+		if event["event"] != "error" || event["request_id"] == "" {
+			t.Fatalf("unexpected web event %v", event)
+		}
+		if i == 0 {
+			bot.updates <- tgbotapi.Update{UpdateID: 3, CallbackQuery: &tgbotapi.CallbackQuery{
+				ID: "callback-2", From: user, Message: &tgbotapi.Message{Chat: chat},
+				Data: "a1:" + event["request_id"],
+			}}
+		}
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("expected one HTTP request, got %d", calls.Load())
 	}
 }
 

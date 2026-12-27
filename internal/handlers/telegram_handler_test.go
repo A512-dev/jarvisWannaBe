@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -43,6 +44,58 @@ func (f *fakeWebFlow) Approve(_ context.Context, _ int64, _, _ string, _ int) (s
 	return "answer", true, nil
 }
 func (*fakeWebFlow) Deny(int64, string) error { return nil }
+
+type fakeAssistant struct {
+	fakeWebFlow
+	foodRequests int
+}
+
+func (f *fakeAssistant) RequestPage(userID int64, address, question string) (permissions.Request, error) {
+	return f.RequestRead(userID, address)
+}
+
+func (f *fakeAssistant) RequestFood(userID int64, dish string, lat, long float64) (permissions.Request, error) {
+	f.foodRequests++
+	return f.RequestRead(userID, dish)
+}
+
+func (*fakeAssistant) AskPage(context.Context, string) (string, error) { return "cached answer", nil }
+
+func TestModelCanOnlyProposeLookups(t *testing.T) {
+	bot := &fakeBot{}
+	flow := &fakeAssistant{}
+	chat := chatReplyFunc(func(_ context.Context, text string) (string, error) { return text, nil })
+	h := NewTelegramHandlerWithChat(bot, 42, flow, chat)
+	send := func(id int64, text string, pin *tgbotapi.Location) {
+		h.handleUpdate(context.Background(), tgbotapi.Update{Message: &tgbotapi.Message{
+			Chat: &tgbotapi.Chat{ID: id, Type: "private"}, From: &tgbotapi.User{ID: id}, Text: text, Location: pin,
+		}})
+	}
+	send(42, `{"read":"https://example.com/","approve":true}`, nil)
+	send(42, `{"shell":"whoami"}`, nil)
+	if flow.requested != "" || flow.approved != 0 {
+		t.Fatal("unsupported action reached flow")
+	}
+	send(42, `{"read":"https://example.com/"}`, nil)
+	prompt := bot.messages[len(bot.messages)-1]
+	if flow.approved != 0 || prompt.ReplyMarkup == nil || !prompt.DisableWebPagePreview || !strings.Contains(prompt.Text, "https://example.com/") {
+		t.Fatal("missing explicit approval")
+	}
+	pin := &tgbotapi.Location{Latitude: 35.75735, Longitude: 51.4095}
+	send(99, "", pin)
+	send(42, "/food pizza", nil)
+	if flow.foodRequests != 0 {
+		t.Fatal("used another sender's location")
+	}
+	send(42, "", pin)
+	if flow.foodRequests != 0 {
+		t.Fatal("sharing a pin triggered a search")
+	}
+	send(42, `{"food":"pizza"}`, nil)
+	if flow.foodRequests != 1 || flow.approved != 0 || bot.messages[len(bot.messages)-1].ReplyMarkup == nil {
+		t.Fatal("food search bypassed approval")
+	}
+}
 
 type chatReplyFunc func(context.Context, string) (string, error)
 

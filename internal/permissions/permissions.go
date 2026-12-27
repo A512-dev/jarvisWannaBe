@@ -11,6 +11,7 @@ const (
 	RunShellCommand Action = "run_shell_command"
 	NetworkAccess   Action = "network_access"
 	SearchWeb       Action = "search_web"
+	SearchFood      Action = "search_snappfood"
 	ModifyCart      Action = "modify_cart"
 )
 
@@ -30,7 +31,7 @@ func Classify(action Action) Tier {
 	switch action {
 	case ReadUserMessage:
 		return Automatic
-	case NetworkAccess, SearchWeb:
+	case NetworkAccess, SearchWeb, SearchFood:
 		return Approval
 	case ReadFile, ModifyFile, RunShellCommand, ModifyCart:
 		return HighRiskApproval

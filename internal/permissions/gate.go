@@ -88,6 +88,14 @@ func (g *Gate) Create(userID int64, actions []Action, target string) (Request, e
 		Tier: tier, ApprovalsRequired: approvals, ExpiresAt: g.now().Add(g.ttl),
 	}
 	g.requests[request.ID] = &pendingRequest{request: request, confirmations: make(map[string]struct{})}
+	if slices.Contains(actions, SearchFood) {
+		id := request.ID
+		time.AfterFunc(g.ttl, func() {
+			g.mu.Lock()
+			defer g.mu.Unlock()
+			delete(g.requests, id)
+		})
+	}
 	return copyRequest(request), nil
 }
 

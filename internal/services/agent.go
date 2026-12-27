@@ -43,6 +43,10 @@ func NewAgentWithHistory(llm LLM, history HistoryStore) *Agent {
 
 // Respond sends a message and saves the completed exchange when configured.
 func (a *Agent) Respond(ctx context.Context, message string) (string, error) {
+	return a.respond(ctx, message, message)
+}
+
+func (a *Agent) respond(ctx context.Context, message, prompt string) (string, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
@@ -50,7 +54,7 @@ func (a *Agent) Respond(ctx context.Context, message string) (string, error) {
 		return "", errors.New("agent conversation must be recreated after a failed exchange")
 	}
 	if a.history == nil {
-		return a.llm.Generate(ctx, message)
+		return a.llm.Generate(ctx, prompt)
 	}
 
 	messages, err := a.history.Load()
@@ -70,7 +74,7 @@ func (a *Agent) Respond(ctx context.Context, message string) (string, error) {
 		a.initialized = true
 	}
 
-	response, err := a.llm.Generate(ctx, message)
+	response, err := a.llm.Generate(ctx, prompt)
 	if err != nil {
 		// The backend may have accepted the message even if its response failed.
 		a.broken = true
