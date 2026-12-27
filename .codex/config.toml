@@ -1,0 +1,5 @@
+[mcp_servers.snapp]
+command = 'C:\Users\arshia vashani\AppData\Local\Jarvis\snapp-mcp-a7fbb9c\.venv\Scripts\python.exe'
+args = ['-m', 'snapp_mcp.server']
+cwd = 'C:\Users\arshia vashani\AppData\Local\Jarvis\snapp-mcp-a7fbb9c\src'
+env_vars = ['SNAPP_MCP_PROXY']

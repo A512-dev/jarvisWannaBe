@@ -9,7 +9,8 @@
       "program": "${workspaceFolder}/cmd/agent",
       "cwd": "${workspaceFolder}",
       "env": {
-        "APP_ENV": "development"
+        "APP_ENV": "development",
+        "Path": "${env:Path};${extensionInstallFolder:openai.chatgpt}\\bin\\windows-x86_64"
       }
     }
   ]
