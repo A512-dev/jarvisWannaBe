@@ -26,9 +26,8 @@ type Codex struct {
 
 var _ LLM = (*Codex)(nil)
 
-// ErrCodexPermissionsNotConfigured prevents Codex from starting before
-// Jarvis can enforce the user's action permissions.
-var ErrCodexPermissionsNotConfigured = errors.New("Codex is unavailable until action permissions are configured")
+// ErrCodexPermissionsNotConfigured means the server did not confirm isolation.
+var ErrCodexPermissionsNotConfigured = errors.New("Codex did not confirm a tool-free conversation")
 
 // RestoreHistory supplies Jarvis-owned messages to a new Codex conversation.
 func (c *Codex) RestoreHistory(messages []data.Message) error {
@@ -46,8 +45,7 @@ func (c *Codex) RestoreHistory(messages []data.Message) error {
 	return nil
 }
 
-// Generate sends a message to the same read-only Codex conversation.
-// Jarvis's action tiers and interactive approvals are not yet integrated.
+// Generate sends a message to the same tool-free Codex conversation.
 func (c *Codex) Generate(ctx context.Context, message string) (string, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -59,8 +57,9 @@ func (c *Codex) Generate(ctx context.Context, message string) (string, error) {
 		return "", err
 	}
 	if c.session == nil {
-		// A read-only sandbox still permits actions that need a tier decision.
-		return "", ErrCodexPermissionsNotConfigured
+		if err := c.start(); err != nil {
+			return "", err
+		}
 	}
 
 	// Killing the process unblocks I/O if the request is cancelled.
@@ -164,9 +163,10 @@ func (s *codexSession) turn(prompt string) (string, error) {
 		}
 	} else if err := s.send.Encode(map[string]any{
 		"id": 0, "method": "initialize",
-		"params": map[string]any{"clientInfo": map[string]string{
-			"name": "jarvis", "version": "0.1.0",
-		}},
+		"params": map[string]any{
+			"clientInfo":   map[string]string{"name": "jarvis", "version": "0.1.0"},
+			"capabilities": map[string]bool{"experimentalApi": true},
+		},
 	}); err != nil {
 		return "", fmt.Errorf("initialize Codex: %w", err)
 	}
@@ -191,19 +191,34 @@ func (s *codexSession) turn(prompt string) (string, error) {
 			}
 			if err := s.send.Encode(map[string]any{
 				"id": 1, "method": "thread/start", "params": map[string]any{
-					"approvalPolicy": "never", "sandbox": "read-only", "ephemeral": true,
+					"approvalPolicy":        "never",
+					"ephemeral":             true,
+					"isolatedDynamicTools":  true,
+					"environments":          []any{},
+					"dynamicTools":          []any{},
+					"baseInstructions":      "You are Jarvis, a personal assistant for everyday tasks.",
+					"developerInstructions": "Reply in plain text suitable for Telegram.",
 				},
 			}); err != nil {
 				return "", fmt.Errorf("start Codex thread: %w", err)
 			}
 		case "1":
 			var result struct {
-				Thread struct {
-					ID string `json:"id"`
+				IsolatedDynamicTools bool     `json:"isolatedDynamicTools"`
+				InstructionSources   []string `json:"instructionSources"`
+				Thread               struct {
+					ID           string            `json:"id"`
+					Ephemeral    bool              `json:"ephemeral"`
+					Environments []json.RawMessage `json:"environments"`
 				} `json:"thread"`
 			}
 			if err := json.Unmarshal(msg.Result, &result); err != nil || result.Thread.ID == "" {
 				return "", errors.New("Codex returned an invalid thread")
+			}
+			if !result.IsolatedDynamicTools || !result.Thread.Ephemeral ||
+				result.Thread.Environments == nil || len(result.Thread.Environments) != 0 ||
+				result.InstructionSources == nil || len(result.InstructionSources) != 0 {
+				return "", ErrCodexPermissionsNotConfigured
 			}
 			s.threadID = result.Thread.ID
 			if len(s.history) > 0 {

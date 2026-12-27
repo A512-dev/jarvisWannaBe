@@ -27,15 +27,26 @@ type webFlow interface {
 	Deny(int64, string) error
 }
 
+type chatResponder interface {
+	Respond(context.Context, string) (string, error)
+}
+
 // TelegramHandler handles private Telegram messages from one authorized user.
 type TelegramHandler struct {
 	bot     telegramBot
 	userID  int64
 	webFlow webFlow
+	chat    chatResponder
 }
 
 func NewTelegramHandler(bot telegramBot, userID int64, flow webFlow) *TelegramHandler {
 	return &TelegramHandler{bot: bot, userID: userID, webFlow: flow}
+}
+
+func NewTelegramHandlerWithChat(bot telegramBot, userID int64, flow webFlow, chat chatResponder) *TelegramHandler {
+	handler := NewTelegramHandler(bot, userID, flow)
+	handler.chat = chat
+	return handler
 }
 
 // Run receives updates using long polling until the context is cancelled.
@@ -83,6 +94,9 @@ func (h *TelegramHandler) handleUpdate(ctx context.Context, update tgbotapi.Upda
 		return
 	}
 	text := strings.TrimSpace(message.Text)
+	if text == "" {
+		return
+	}
 	command, argument, _ := strings.Cut(text, " ")
 	command, _, _ = strings.Cut(command, "@")
 	argument = strings.TrimSpace(argument)
@@ -94,7 +108,19 @@ func (h *TelegramHandler) handleUpdate(ctx context.Context, update tgbotapi.Upda
 	case "/search":
 		request, err = h.webFlow.RequestSearch(h.userID, argument)
 	default:
-		h.send(message.Chat.ID, "Use /read followed by a URL, or /search followed by a question.")
+		if h.chat == nil || strings.HasPrefix(text, "/") {
+			h.send(message.Chat.ID, "Send a message to chat, or use /read followed by a URL.")
+			return
+		}
+		turnCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+		defer cancel()
+		reply, err := h.chat.Respond(turnCtx, text)
+		if err != nil {
+			h.send(message.Chat.ID, "Jarvis couldn't reply. Check the bot console.")
+			log.Printf("Chat reply failed: %v", err)
+			return
+		}
+		h.send(message.Chat.ID, reply)
 		return
 	}
 	if err != nil {

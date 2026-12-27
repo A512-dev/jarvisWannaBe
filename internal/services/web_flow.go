@@ -69,7 +69,7 @@ func (f *WebFlow) RequestRead(userID int64, address string) (permissions.Request
 // RequestSearch prepares approval for a specific Google search question.
 func (f *WebFlow) RequestSearch(userID int64, question string) (permissions.Request, error) {
 	if f.gate == nil || f.search == nil {
-		return permissions.Request{}, errors.New("Google search is unavailable; configure a Gemini API key")
+		return permissions.Request{}, errors.New("Google search is unavailable")
 	}
 	if strings.TrimSpace(question) == "" || len(question) > 2000 {
 		return permissions.Request{}, errors.New("search question must be between 1 and 2000 bytes")

@@ -44,6 +44,34 @@ func (f *fakeWebFlow) Approve(_ context.Context, _ int64, _, _ string, _ int) (s
 }
 func (*fakeWebFlow) Deny(int64, string) error { return nil }
 
+type chatReplyFunc func(context.Context, string) (string, error)
+
+func (reply chatReplyFunc) Respond(ctx context.Context, text string) (string, error) {
+	return reply(ctx, text)
+}
+
+func TestHandlerChatsOnlyWithAuthorizedPrivateUser(t *testing.T) {
+	bot := &fakeBot{}
+	var received []string
+	handler := NewTelegramHandlerWithChat(bot, 42, &fakeWebFlow{}, chatReplyFunc(func(_ context.Context, text string) (string, error) {
+		received = append(received, text)
+		return "Hello from Jarvis", nil
+	}))
+	for _, message := range []*tgbotapi.Message{
+		{From: &tgbotapi.User{ID: 99}, Chat: &tgbotapi.Chat{ID: 99, Type: "private"}, Text: "Other user"},
+		{From: &tgbotapi.User{ID: 42}, Chat: &tgbotapi.Chat{ID: -1, Type: "group"}, Text: "Group message"},
+		{From: &tgbotapi.User{ID: 42}, Chat: &tgbotapi.Chat{ID: 42, Type: "private"}, Text: "  Hello "},
+	} {
+		handler.handleUpdate(context.Background(), tgbotapi.Update{Message: message})
+	}
+	if len(received) != 1 || received[0] != "Hello" {
+		t.Fatalf("unexpected chat input: %q", received)
+	}
+	if len(bot.messages) != 1 || bot.messages[0].Text != "Hello from Jarvis" {
+		t.Fatalf("unexpected Telegram reply: %+v", bot.messages)
+	}
+}
+
 func TestHandlerIgnoresUnauthorizedAndGroupMessages(t *testing.T) {
 	bot := &fakeBot{}
 	flow := &fakeWebFlow{}

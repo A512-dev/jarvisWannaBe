@@ -15,10 +15,12 @@ import (
 	"example.com/jarvis/internal/data"
 )
 
+const isolatedCodexThread = `{"id":1,"result":{"isolatedDynamicTools":true,"instructionSources":[],"thread":{"id":"thread-1","ephemeral":true,"environments":[]}}}`
+
 func TestCodexTurn(t *testing.T) {
 	server := strings.NewReader(strings.Join([]string{
 		`{"id":0,"result":{}}`,
-		`{"id":1,"result":{"thread":{"id":"thread-1"}}}`,
+		isolatedCodexThread,
 		`{"id":2,"result":{"turn":{"id":"turn-1"}}}`,
 		`{"method":"item/completed","params":{"threadId":"thread-1","turnId":"turn-1","item":{"type":"agentMessage","text":"Hello"}}}`,
 		`{"method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"turn-1","status":"completed"}}}`,
@@ -42,8 +44,13 @@ func TestCodexTurn(t *testing.T) {
 		t.Fatalf("got %d requests, want 4", len(messages))
 	}
 	params := messages[2]["params"].(map[string]any)
-	if params["approvalPolicy"] != "never" || params["sandbox"] != "read-only" || params["ephemeral"] != true {
+	if params["approvalPolicy"] != "never" || params["isolatedDynamicTools"] != true || params["ephemeral"] != true {
 		t.Fatalf("unexpected Codex permissions: %v", params)
+	}
+	for _, key := range []string{"environments", "dynamicTools"} {
+		if values, ok := params[key].([]any); !ok || len(values) != 0 {
+			t.Fatalf("expected an empty %s list, got %v", key, params[key])
+		}
 	}
 	turn := messages[3]["params"].(map[string]any)
 	input := turn["input"].([]any)[0].(map[string]any)
@@ -63,7 +70,7 @@ func TestCodexTurnRejectsInteractiveRequests(t *testing.T) {
 func TestCodexTurnRejectsFailedTurns(t *testing.T) {
 	server := strings.NewReader(strings.Join([]string{
 		`{"id":0,"result":{}}`,
-		`{"id":1,"result":{"thread":{"id":"thread-1"}}}`,
+		isolatedCodexThread,
 		`{"id":2,"result":{"turn":{"id":"turn-1"}}}`,
 		`{"method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"turn-1","status":"failed","error":{"message":"failed"}}}}`,
 	}, "\n"))
@@ -76,7 +83,7 @@ func TestCodexTurnRejectsFailedTurns(t *testing.T) {
 func TestCodexSessionKeepsConversationBetweenMessages(t *testing.T) {
 	server := strings.NewReader(strings.Join([]string{
 		`{"id":0,"result":{}}`,
-		`{"id":1,"result":{"thread":{"id":"thread-1"}}}`,
+		isolatedCodexThread,
 		`{"id":2,"result":{"turn":{"id":"turn-1"}}}`,
 		`{"method":"item/completed","params":{"threadId":"thread-1","turnId":"turn-1","item":{"type":"agentMessage","text":"First answer"}}}`,
 		`{"method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"turn-1","status":"completed"}}}`,
@@ -115,7 +122,7 @@ func TestCodexSessionKeepsConversationBetweenMessages(t *testing.T) {
 func TestCodexSessionRestoresJarvisHistory(t *testing.T) {
 	server := strings.NewReader(strings.Join([]string{
 		`{"id":0,"result":{}}`,
-		`{"id":1,"result":{"thread":{"id":"thread-1"}}}`,
+		isolatedCodexThread,
 		`{"id":3,"result":{}}`,
 		`{"id":2,"result":{"turn":{"id":"turn-1"}}}`,
 		`{"method":"item/completed","params":{"threadId":"thread-1","turnId":"turn-1","item":{"type":"agentMessage","text":"Welcome back"}}}`,
@@ -211,14 +218,18 @@ func TestCodexCancellationStopsProcess(t *testing.T) {
 	}
 }
 
-func TestCodexDoesNotStartWithoutPermissionControls(t *testing.T) {
-	backend := &Codex{}
-	_, err := backend.Generate(context.Background(), "Hello")
+func TestCodexDoesNotSendMessagesWithoutConfirmedIsolation(t *testing.T) {
+	var requests bytes.Buffer
+	server := strings.NewReader("{\"id\":0,\"result\":{}}\n" +
+		`{"id":1,"result":{"instructionSources":[],"thread":{"id":"thread-1","ephemeral":true,"environments":[]}}}`)
+	session := newCodexSession(&requests, server)
+	session.history = []data.Message{{Role: data.UserRole, Content: "Earlier message"}}
+	_, err := session.turn("Hello")
 	if !errors.Is(err, ErrCodexPermissionsNotConfigured) {
-		t.Fatalf("expected missing-permissions error, got %v", err)
+		t.Fatalf("expected unconfirmed-isolation error, got %v", err)
 	}
-	if backend.cmd != nil {
-		t.Fatal("Codex started without permission controls")
+	if strings.Contains(requests.String(), "turn/start") || strings.Contains(requests.String(), "thread/inject_items") {
+		t.Fatal("Codex received conversation data without confirming isolation")
 	}
 }
 
