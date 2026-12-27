@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -14,6 +15,8 @@ type Config struct {
 	AllowedUserID int64
 	GeminiAPIKey  string
 	GeminiModel   string
+	ProxyURL      *url.URL
+	ProxyOn403    bool
 }
 
 // Load reads and validates the environment variables needed by the bot.
@@ -41,6 +44,26 @@ func Load() (Config, error) {
 		return Config{}, fmt.Errorf("ALLOWED_USER_ID must be a valid int64: %w", err)
 	}
 
+	var proxyURL *url.URL
+	if raw := strings.TrimSpace(os.Getenv("PROXY_URL")); raw != "" {
+		proxyURL, err = url.Parse(raw)
+		if err != nil || proxyURL.Scheme != "http" || proxyURL.Hostname() == "" || proxyURL.Port() == "" ||
+			proxyURL.User != nil || proxyURL.RawQuery != "" || proxyURL.Fragment != "" ||
+			(proxyURL.Path != "" && proxyURL.Path != "/") {
+			return Config{}, fmt.Errorf("PROXY_URL must be an HTTP proxy such as http://127.0.0.1:10808")
+		}
+		port, err := strconv.ParseUint(proxyURL.Port(), 10, 16)
+		if err != nil || port == 0 {
+			return Config{}, fmt.Errorf("invalid PROXY_URL port")
+		}
+	}
+	var proxyOn403 bool
+	if raw := strings.TrimSpace(os.Getenv("PROXY_ON_403")); raw != "" {
+		proxyOn403, err = strconv.ParseBool(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("PROXY_ON_403 must be true or false")
+		}
+	}
 	model := strings.TrimSpace(os.Getenv("GEMINI_MODEL"))
 	if model == "" {
 		model = "gemini-helium"
@@ -48,6 +71,8 @@ func Load() (Config, error) {
 	return Config{
 		TelegramToken: token,
 		AllowedUserID: allowedUserID,
+		ProxyURL:      proxyURL,
+		ProxyOn403:    proxyOn403,
 		GeminiAPIKey:  strings.TrimSpace(os.Getenv("GEMINI_API_KEY")),
 		GeminiModel:   model,
 	}, nil

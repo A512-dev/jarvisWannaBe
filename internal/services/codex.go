@@ -7,7 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
+	"os"
 	"os/exec"
+	"strings"
 	"sync"
 
 	"example.com/jarvis/internal/data"
@@ -16,12 +19,14 @@ import (
 // Codex uses a local Codex app-server as an LLM backend.
 // One instance keeps one conversation until it is closed.
 type Codex struct {
-	mu      sync.Mutex
-	cmd     *exec.Cmd
-	stdin   io.WriteCloser
-	session *codexSession
-	closed  bool
-	history []data.Message
+	ProxyURL   *url.URL
+	ProxyOn403 bool
+	mu         sync.Mutex
+	cmd        *exec.Cmd
+	stdin      io.WriteCloser
+	session    *codexSession
+	closed     bool
+	history    []data.Message
 }
 
 var _ LLM = (*Codex)(nil)
@@ -56,8 +61,27 @@ func (c *Codex) Generate(ctx context.Context, message string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
+	response, err := c.generate(ctx, message, false)
+	if c.ProxyURL != nil && errors.Is(err, errCodexConnect) && ctx.Err() == nil {
+		c.stop()
+		response, err = c.generate(ctx, message, true)
+		// Start direct again on the next turn, restoring completed exchanges.
+		c.stop()
+	}
+	if err != nil {
+		c.close()
+		return "", err
+	}
+	if c.ProxyURL != nil {
+		c.history = append(c.history, data.Message{Role: data.UserRole, Content: message},
+			data.Message{Role: data.AssistantRole, Content: response})
+	}
+	return response, nil
+}
+
+func (c *Codex) generate(ctx context.Context, message string, viaProxy bool) (string, error) {
 	if c.session == nil {
-		if err := c.start(); err != nil {
+		if err := c.start(viaProxy); err != nil {
 			return "", err
 		}
 	}
@@ -75,16 +99,27 @@ func (c *Codex) Generate(ctx context.Context, message string) (string, error) {
 	if ctx.Err() != nil {
 		err = ctx.Err()
 	}
-	if err != nil {
-		// A failed or interrupted protocol exchange cannot safely be resumed.
-		c.close()
-		return "", err
-	}
-	return response, nil
+	return response, err
 }
 
-func (c *Codex) start() error {
+func (c *Codex) start(viaProxy bool) error {
 	cmd := exec.Command("codex", "app-server", "--stdio")
+	if c.ProxyURL != nil {
+		for _, entry := range os.Environ() {
+			key, _, _ := strings.Cut(entry, "=")
+			switch strings.ToUpper(key) {
+			case "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY":
+				continue
+			}
+			cmd.Env = append(cmd.Env, entry)
+		}
+		if viaProxy {
+			proxy := c.ProxyURL.String()
+			cmd.Env = append(cmd.Env, "HTTP_PROXY="+proxy, "HTTPS_PROXY="+proxy)
+		} else {
+			cmd.Env = append(cmd.Env, "NO_PROXY=*")
+		}
+	}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return fmt.Errorf("open Codex input: %w", err)
@@ -102,6 +137,8 @@ func (c *Codex) start() error {
 	c.cmd = cmd
 	c.stdin = stdin
 	c.session = newCodexSession(stdin, stdout)
+	c.session.allowFallback = c.ProxyURL != nil && !viaProxy
+	c.session.proxyOn403 = c.ProxyOn403
 	c.session.history = c.history
 	return nil
 }
@@ -116,10 +153,17 @@ func (c *Codex) Close() error {
 
 func (c *Codex) close() {
 	c.closed = true
+	c.stop()
+}
+
+func (c *Codex) stop() {
 	if c.cmd != nil {
 		_ = c.stdin.Close()
 		_ = c.cmd.Process.Kill()
 		_ = c.cmd.Wait()
+		c.cmd = nil
+		c.session = nil
+		c.stdin = nil
 	}
 }
 
@@ -134,10 +178,38 @@ type codexMessage struct {
 }
 
 type codexSession struct {
-	send     *json.Encoder
-	scanner  *bufio.Scanner
-	threadID string
-	history  []data.Message
+	allowFallback bool
+	proxyOn403    bool
+	send          *json.Encoder
+	scanner       *bufio.Scanner
+	threadID      string
+	history       []data.Message
+}
+
+var errCodexConnect = errors.New("Codex could not connect directly")
+
+type codexTurnError struct {
+	Message string          `json:"message"`
+	Info    json.RawMessage `json:"codexErrorInfo"`
+}
+
+// Only retry connection establishment failures, never interrupted streams.
+func (s *codexSession) retryable(failure codexTurnError) bool {
+	if !s.allowFallback {
+		return false
+	}
+	var info map[string]struct {
+		Status *int `json:"httpStatusCode"`
+	}
+	if json.Unmarshal(failure.Info, &info) != nil {
+		return false
+	}
+	for _, key := range []string{"httpConnectionFailed", "responseStreamConnectionFailed"} {
+		if detail, ok := info[key]; ok {
+			return detail.Status == nil || (s.proxyOn403 && *detail.Status == 403)
+		}
+	}
+	return false
 }
 
 func newCodexSession(input io.Writer, output io.Reader) *codexSession {
@@ -172,6 +244,7 @@ func (s *codexSession) turn(prompt string) (string, error) {
 	}
 
 	var turnID, answer string
+	var responseStarted bool
 	for s.scanner.Scan() {
 		var msg codexMessage
 		if err := json.Unmarshal(s.scanner.Bytes(), &msg); err != nil {
@@ -260,6 +333,18 @@ func (s *codexSession) turn(prompt string) (string, error) {
 		}
 
 		switch msg.Method {
+		case "item/agentMessage/delta", "item/reasoning/textDelta", "item/reasoning/summaryTextDelta":
+			responseStarted = true
+		case "error":
+			var event struct {
+				ThreadID string         `json:"threadId"`
+				TurnID   string         `json:"turnId"`
+				Error    codexTurnError `json:"error"`
+			}
+			if json.Unmarshal(msg.Params, &event) == nil && turnID != "" && event.TurnID == turnID &&
+				event.ThreadID == s.threadID && !responseStarted && s.retryable(event.Error) {
+				return "", errCodexConnect
+			}
 		case "item/completed":
 			var params struct {
 				ThreadID string `json:"threadId"`
@@ -273,17 +358,16 @@ func (s *codexSession) turn(prompt string) (string, error) {
 				return "", fmt.Errorf("read Codex item: %w", err)
 			}
 			if turnID != "" && params.ThreadID == s.threadID && params.TurnID == turnID && params.Item.Type == "agentMessage" {
+				responseStarted = true
 				answer = params.Item.Text
 			}
 		case "turn/completed":
 			var params struct {
 				ThreadID string `json:"threadId"`
 				Turn     struct {
-					ID     string `json:"id"`
-					Status string `json:"status"`
-					Error  *struct {
-						Message string `json:"message"`
-					} `json:"error"`
+					ID     string          `json:"id"`
+					Status string          `json:"status"`
+					Error  *codexTurnError `json:"error"`
 				} `json:"turn"`
 			}
 			if err := json.Unmarshal(msg.Params, &params); err != nil {
@@ -294,6 +378,9 @@ func (s *codexSession) turn(prompt string) (string, error) {
 			}
 			if params.Turn.Status != "completed" {
 				if params.Turn.Error != nil {
+					if !responseStarted && s.retryable(*params.Turn.Error) {
+						return "", errCodexConnect
+					}
 					return "", fmt.Errorf("Codex turn %s: %s", params.Turn.Status, params.Turn.Error.Message)
 				}
 				return "", fmt.Errorf("Codex turn %s", params.Turn.Status)

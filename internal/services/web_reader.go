@@ -1,7 +1,9 @@
 package services
 
 import (
+	"bufio"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -44,8 +46,10 @@ type WebPage struct {
 
 // WebReader reads a specific URL after a matching one-use network approval.
 type WebReader struct {
-	gate   *permissions.Gate
-	client *http.Client
+	gate       *permissions.Gate
+	client     *http.Client
+	fallback   *http.Client
+	proxyOn403 bool
 }
 
 func NewWebReader(gate *permissions.Gate) *WebReader {
@@ -62,6 +66,77 @@ func NewWebReader(gate *permissions.Gate) *WebReader {
 			},
 		},
 	}
+}
+
+// NewWebReaderWithProxy retries the same approved GET once through V2Ray.
+func NewWebReaderWithProxy(gate *permissions.Gate, proxy *url.URL, on403 bool) *WebReader {
+	reader := NewWebReader(gate)
+	if proxy == nil {
+		return reader
+	}
+	fallback := *reader.client
+	fallback.Transport = &http.Transport{
+		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			return dialPublic(ctx, network, address, func(ctx context.Context, network, target string) (net.Conn, error) {
+				return connectProxy(ctx, proxy.Host, target)
+			})
+		},
+	}
+	reader.fallback = &fallback
+	reader.proxyOn403 = on403
+	return reader
+}
+
+// CONNECT to the checked IP so the proxy cannot resolve the host to a private
+// address. The original URL still controls the Host header and TLS verification.
+func connectProxy(ctx context.Context, proxy, target string) (net.Conn, error) {
+	var dialer net.Dialer
+	conn, err := dialer.DialContext(ctx, "tcp", proxy)
+	if err != nil {
+		return nil, err
+	}
+	if err := conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	req := &http.Request{Method: http.MethodConnect, URL: &url.URL{Opaque: target}, Host: target}
+	if err := req.Write(conn); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(conn), req)
+	if err != nil {
+		conn.Close()
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		conn.Close()
+		return nil, fmt.Errorf("proxy CONNECT returned HTTP %d", resp.StatusCode)
+	}
+	if err := conn.SetDeadline(time.Time{}); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	return conn, nil
+}
+
+func (r *WebReader) fetch(req *http.Request) (*http.Response, error) {
+	resp, err := r.client.Do(req)
+	if r.fallback == nil || req.Context().Err() != nil {
+		return resp, err
+	}
+	if err == nil {
+		if !r.proxyOn403 || resp.StatusCode != http.StatusForbidden {
+			return resp, nil
+		}
+		resp.Body.Close()
+	} else {
+		var certErr *tls.CertificateVerificationError
+		if errors.As(err, &certErr) || errors.Is(err, errNoPublicAddress) {
+			return nil, err
+		}
+	}
+	return r.fallback.Do(req.Clone(req.Context()))
 }
 
 // Read consumes approval for this exact URL before making the request.
@@ -81,7 +156,7 @@ func (r *WebReader) Read(ctx context.Context, userID int64, approvalID, address 
 	if err := r.gate.Consume(userID, approvalID, []permissions.Action{permissions.NetworkAccess}, address); err != nil {
 		return WebPage{}, fmt.Errorf("authorize website request: %w", err)
 	}
-	response, err := r.client.Do(request)
+	response, err := r.fetch(request)
 	if err != nil {
 		return WebPage{}, fmt.Errorf("read website: %w", err)
 	}
@@ -157,6 +232,13 @@ func (p WebPage) Text() (string, error) {
 // Resolve and connect to a public address directly, avoiding DNS rebinding
 // between an address check and the connection.
 func publicDialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	var dialer net.Dialer
+	return dialPublic(ctx, network, address, dialer.DialContext)
+}
+
+var errNoPublicAddress = errors.New("website has no public address")
+
+func dialPublic(ctx context.Context, network, address string, dial func(context.Context, string, string) (net.Conn, error)) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(address)
 	if err != nil {
 		return nil, err
@@ -165,18 +247,19 @@ func publicDialContext(ctx context.Context, network, address string) (net.Conn, 
 	if err != nil {
 		return nil, err
 	}
-	var dialer net.Dialer
+	lastErr := errNoPublicAddress
 	for _, ip := range addresses {
 		ip = ip.Unmap()
 		if !isPublicAddress(ip) {
 			continue
 		}
-		conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		conn, err := dial(ctx, network, net.JoinHostPort(ip.String(), port))
 		if err == nil {
 			return conn, nil
 		}
+		lastErr = err
 	}
-	return nil, errors.New("website has no reachable public address")
+	return nil, lastErr
 }
 
 func isPublicAddress(ip netip.Addr) bool {

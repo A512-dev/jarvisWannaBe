@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"time"
@@ -32,16 +33,28 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	reader := services.NewWebReader(gate)
+	reader := services.NewWebReaderWithProxy(gate, cfg.ProxyURL, cfg.ProxyOn403)
 	flow := services.NewWebFlow(gate, reader, nil)
-	backend := &services.Codex{}
+	backend := &services.Codex{ProxyURL: cfg.ProxyURL, ProxyOn403: cfg.ProxyOn403}
 	defer backend.Close()
 	history := data.NewHistoryStore("internal/data/state/history.json")
 	agent := services.NewAgentWithHistory(backend, history)
-	bot, err := tgbotapi.NewBotAPIWithClient(cfg.TelegramToken, tgbotapi.APIEndpoint, &http.Client{Timeout: 45 * time.Second})
+	client := &http.Client{Timeout: 45 * time.Second}
+	if cfg.ProxyURL != nil {
+		transport := http.DefaultTransport.(*http.Transport).Clone()
+		transport.Proxy = http.ProxyURL(cfg.ProxyURL)
+		client.Transport = transport
+		log.Print("Telegram uses the configured proxy. Web reads and Codex try direct first.")
+	}
+	bot, err := tgbotapi.NewBotAPIWithClient(cfg.TelegramToken, tgbotapi.APIEndpoint, client)
+	var networkErr *url.Error
+	if cfg.ProxyURL != nil && errors.As(err, &networkErr) {
+		log.Print("Telegram connection failed. Retrying through the proxy.")
+		bot, err = tgbotapi.NewBotAPIWithClient(cfg.TelegramToken, tgbotapi.APIEndpoint, client)
+	}
 	if err != nil {
 		// The underlying HTTP error can contain the bot token in its URL.
-		return errors.New("could not connect to Telegram; check the bot token and network")
+		return errors.New("could not connect to Telegram. Check the bot token, network and proxy settings")
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
