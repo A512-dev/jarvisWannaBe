@@ -19,7 +19,7 @@ import (
 	"golang.org/x/net/html"
 )
 
-const maxPageBytes = 1024 * 1024
+const maxPageBytes = 8 * 1024 * 1024
 
 var nonPublicPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("0.0.0.0/8"),
@@ -42,6 +42,7 @@ type WebPage struct {
 	URL         string
 	ContentType string
 	Content     string
+	Truncated   bool
 }
 
 // WebReader reads a specific URL after a matching one-use network approval.
@@ -179,10 +180,11 @@ func (r *WebReader) Read(ctx context.Context, userID int64, approvalID, address 
 	if err != nil {
 		return WebPage{}, fmt.Errorf("read website body: %w", err)
 	}
-	if len(body) > maxPageBytes {
-		return WebPage{}, errors.New("website response exceeds the size limit")
+	truncated := len(body) > maxPageBytes
+	if truncated {
+		body = body[:maxPageBytes]
 	}
-	return WebPage{URL: address, ContentType: contentType, Content: string(body)}, nil
+	return WebPage{URL: address, ContentType: contentType, Content: string(body), Truncated: truncated}, nil
 }
 
 func validateWebURL(address string) error {

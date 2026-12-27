@@ -124,7 +124,13 @@ func (f *WebFlow) Approve(ctx context.Context, userID int64, id, confirmationID 
 			return "", false, err
 		}
 		if text == "" {
+			if page.Truncated {
+				return "", false, fmt.Errorf("no readable text in the first %d MiB of the page", maxPageBytes/(1024*1024))
+			}
 			return "", false, errors.New("website has no readable text")
+		}
+		if page.Truncated {
+			return fmt.Sprintf("Source: %s\n\n[Showing text from the first %d MiB of the page]\n\n%s", page.URL, maxPageBytes/(1024*1024), text), true, nil
 		}
 		return fmt.Sprintf("Source: %s\n\n%s", page.URL, text), true, nil
 	case "search":

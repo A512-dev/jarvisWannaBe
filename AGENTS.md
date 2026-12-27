@@ -29,4 +29,4 @@
 
 ## Changes and Git
 
-- When the user explicitly requests code changes, keep them minimal. Ask for the user's permission before each commit, including small commits. Preserve existing work and do not commit unrelated changes.
+- When the user explicitly requests code changes, keep them minimal and make small, focused commits as appropriate. Preserve existing work and do not commit unrelated changes.
